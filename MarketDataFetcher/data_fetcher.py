@@ -2,8 +2,6 @@ import os
 import requests
 import numpy as np
 import pandas as pd
-import yfinance as yf
-from statsmodels.tsa.api import VAR
 import networkx as nx
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
@@ -51,9 +49,13 @@ def load_skeleton_and_tickers(skeleton_csv="skeleton_W_matrix.csv"):
         mask_df = pd.read_csv(skeleton_csv, index_col=0)
         tickers = [str(t).strip().upper() for t in mask_df.index]
         mask_df.index = tickers
-        mask_df.columns = tickers
+        mask_df.columns = [str(t).strip().upper() for t in mask_df.columns]
+        if not mask_df.index.is_unique or not mask_df.columns.is_unique or set(mask_df.columns) != set(tickers):
+            raise ValueError("Skeleton adjacency matrix must have matching, unique row and column tickers.")
+        mask_df = mask_df.loc[tickers, tickers]
 
-    np.fill_diagonal(mask_df.values, 1.0)
+    for ticker in tickers:
+        mask_df.loc[ticker, ticker] = 1.0
     print(f"  ✓ Extracted {len(tickers)} unique assets: {tickers}")
     return tickers, mask_df
 
@@ -93,7 +95,10 @@ def get_dolthub_iv_history(tickers, lookback_days=252):
     df['iv_current'] = df['iv_current'].astype(float)
 
     pivot_df = df.pivot(index='date', columns='act_symbol', values='iv_current').sort_index()
-    cleaned_df = pivot_df.ffill().tail(lookback_days).dropna(axis=1)
+    missing_tickers = sorted(set(tickers) - set(pivot_df.columns))
+    if missing_tickers:
+        raise ValueError(f"Missing IV history for {', '.join(missing_tickers)}.")
+    cleaned_df = pivot_df.loc[:, tickers].dropna().tail(lookback_days)
 
     print(f"  ✓ Retrieved {len(cleaned_df)} trading days of IV data for {len(cleaned_df.columns)} equities")
     return cleaned_df
@@ -103,6 +108,8 @@ def get_equity_price_history(tickers, lookback_days=252):
     """
     Fetches daily adjusted closing prices for equities from Yahoo Finance.
     """
+    import yfinance as yf
+
     print(f"\nFetching equity price history for {len(tickers)} assets (For Return Correlations)...")
     
     try:
@@ -152,6 +159,8 @@ def calculate_return_correlation_matrix(price_dataframe):
     eigenvalues, eigenvectors = np.linalg.eigh(correlation_matrix)
     eigenvalues[eigenvalues < 1e-10] = 1e-10 
     correlation_matrix = eigenvectors @ np.diag(eigenvalues) @ eigenvectors.T
+    standard_deviations = np.sqrt(np.diag(correlation_matrix))
+    correlation_matrix /= np.outer(standard_deviations, standard_deviations)
     
     try:
         L = np.linalg.cholesky(correlation_matrix)
@@ -172,7 +181,7 @@ def export_cholesky_matrix_to_csv(cholesky_L, tickers, output_filename="cholesky
 
 def fit_constrained_var(iv_dataframe, mask_df, lags=1):
     """
-    Fits an equation-by-equation Constrained VAR(1) where lag coefficients 
+    Fits an equation-by-equation constrained VAR(1) of IV changes where lag coefficients
     for disallowed edges in mask_df are strictly forced to 0.0 during OLS estimation.
     
     @param iv_dataframe: Time series of implied volatilities
@@ -180,12 +189,18 @@ def fit_constrained_var(iv_dataframe, mask_df, lags=1):
     @param lags: Number of lags (default: 1)
     @return: ConstrainedVARResults object with coefficients and residual covariance
     """
-    tickers = iv_dataframe.columns
+    if lags != 1:
+        raise ValueError("The constrained VAR supports exactly one lag.")
+
+    changes = iv_dataframe.sort_index().diff()
+    tickers = changes.columns
+    mask_df = mask_df.loc[tickers, tickers]
     N = len(tickers)
-    T = len(iv_dataframe) - lags
-    
-    Y = iv_dataframe.iloc[lags:].values
-    X_lag1 = iv_dataframe.shift(1).iloc[lags:].values
+    Y = changes.iloc[2:].to_numpy()
+    X_lag1 = changes.iloc[1:-1].to_numpy()
+    T = len(Y)
+    if not np.isfinite(Y).all() or not np.isfinite(X_lag1).all():
+        raise ValueError("IV history must contain finite, aligned levels.")
     
     A1_constrained = np.zeros((N, N))
     residuals = np.zeros((T, N))
@@ -193,6 +208,8 @@ def fit_constrained_var(iv_dataframe, mask_df, lags=1):
     for i in range(N):
         # Identify allowed transmitters into asset i (row i in econometric mask)
         allowed_indices = np.where(mask_df.iloc[i, :].values == 1.0)[0]
+        if T <= len(allowed_indices) + 1:
+            raise ValueError(f"Insufficient IV history to fit the VAR equation for {tickers[i]}.")
         
         X_restricted = X_lag1[:, allowed_indices]
         X_restricted_with_const = sm.add_constant(X_restricted, has_constant='add')
@@ -234,7 +251,7 @@ def generate_hybrid_W_matrix(iv_dataframe, tickers, mask_df, lags=1):
     N = len(tickers)
     
     print("  ✓ Fitting Structurally Constrained VAR(1)...")
-    constrained_results = fit_constrained_var(iv_dataframe, mask_df, lags=1)
+    constrained_results = fit_constrained_var(iv_dataframe, mask_df, lags=lags)
     
     # Get the VAR coefficient matrix (already has skeleton applied)
     A1 = constrained_results.A1
@@ -359,7 +376,6 @@ if __name__ == "__main__":
         # 2. Fetch price history (for Cholesky return correlations)
         equity_prices = get_equity_price_history(target_tickers, lookback_days=252)
         correlation_matrix, cholesky_L = calculate_return_correlation_matrix(equity_prices)
-        export_cholesky_matrix_to_csv(cholesky_L, target_tickers, "cholesky_L_matrix.csv")
         
         # 3. Fetch DoltHub IV history (for Network W matrix)
         real_market_ivs = get_dolthub_iv_history(target_tickers, lookback_days=252)
@@ -368,6 +384,7 @@ if __name__ == "__main__":
         W_matrix = generate_hybrid_W_matrix(real_market_ivs, target_tickers, 
                                             mask_df=structural_mask_df, 
                                             lags=1)
+        export_cholesky_matrix_to_csv(cholesky_L, target_tickers, "cholesky_L_matrix.csv")
         
         print("\n=== FINAL ROW-STOCHASTIC W MATRIX ===")
         pd.set_option('display.max_columns', None)
@@ -393,3 +410,4 @@ if __name__ == "__main__":
         print(f"\n[FATAL] Pipeline Exception: {e}")
         import traceback
         traceback.print_exc()
+        raise SystemExit(1)

@@ -20,7 +20,7 @@
  * ARCHITECTURE: Both asset return and volatility processes use Cholesky-transformed
  * shocks (z1_corr = L * z1), ensuring:
  *   - Multi-asset return correlations via empirical L matrix
- *   - Heston leverage effect (rho) preserved within each asset
+ *   - Spot-volatility leverage (rho) preserved within each asset
  *   - Cross-asset volatility spillovers via network matrix W
  */
 class NetworkSimulator {
@@ -61,8 +61,12 @@ public:
      * the non-anticipating property of Itô integration and fulfill Put-Call Parity conditions.
      */
     void simulate() {
-        double sqrt_dt = std::sqrt(config_.dt);
-
+        std::vector<double> step_sizes(config_.num_steps + 1);
+        std::vector<double> root_step_sizes(config_.num_steps + 1);
+        for (int t = 1; t <= config_.num_steps; ++t) {
+            step_sizes[t] = config_.step_size(t);
+            root_step_sizes[t] = std::sqrt(step_sizes[t]);
+        }
         // --- Outer Loop: Independent Monte Carlo Trajectories ---
         for (int p = 0; p < config_.num_paths; ++p) {
             // Initialize t=0 boundary conditions
@@ -71,6 +75,8 @@ public:
 
             // --- Inner Loop: Temporal Propagation (Day-by-Day Marching) ---
             for (int t = 1; t <= config_.num_steps; ++t) {
+                const double dt = step_sizes[t];
+                const double sqrt_dt = root_step_sizes[t];
                 // Fetch states at the left-endpoint (t-1) to preserve adaptedness
                 Eigen::VectorXd s_prev = asset_paths_[p].col(t - 1);
                 Eigen::VectorXd x_prev = log_variance_paths_[p].col(t - 1);
@@ -102,7 +108,7 @@ public:
                 Eigen::VectorXd dws = sqrt_dt * z1_corr;
 
                 // ============================================================================
-                // STEP 4: Construct Brownian Increments for Volatility (Heston Leverage)
+                // STEP 4: Construct Brownian Increments for Log Variance
                 // ============================================================================
                 // dW_v = rho * sqrt(dt) * z1_corr + sqrt(1 - rho^2) * sqrt(dt) * z2
                 // KEY: Uses z1_corr (NOT original z1) to preserve Heston structure while
@@ -125,7 +131,7 @@ public:
                 // dX_t = kappa * (dynamic_target - X_t) * dt + xi * dW_v
                 // The coupled network system propagates volatility shocks via W matrix
                 Eigen::VectorXd x_curr = x_prev +
-                    config_.kappa.cwiseProduct(dynamic_target - x_prev) * config_.dt +
+                    config_.kappa.cwiseProduct(dynamic_target - x_prev) * dt +
                     config_.xi.cwiseProduct(dwv);
 
                 // ============================================================================
@@ -140,7 +146,7 @@ public:
                 // Drift component: includes risk-neutral rate, dividend yield, and Itô correction
                 Eigen::VectorXd price_drift = (Eigen::VectorXd::Constant(config_.num_assets, config_.risk_free_rate)
                     - config_.q
-                    - 0.5 * v_prev) * config_.dt;
+                    - 0.5 * v_prev) * dt;
 
                 // Diffusion component: sqrt(V) * dW_S
                 // Uses Cholesky-correlated Brownian increments (dws) for multi-asset correlations

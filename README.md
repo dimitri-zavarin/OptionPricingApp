@@ -4,6 +4,8 @@
 
 This engine simulates a multi-asset basket under a network-coupled stochastic volatility framework with empirically-calibrated direct equity return correlations. The model tracks a collection of $N$ assets over time $t \in [0, T]$, where the spot prices are defined by the state vector $\vec{S}_t = [S_{1,t}, S_{2,t}, \dots, S_{N,t}]^T$.
 
+The engine models log variance. With network coupling set to zero, the variance process is exponential Ornstein–Uhlenbeck.
+
 ### 1. Continuous-Time Model Dynamics (SDEs)
 
 The joint dynamics of the asset prices and their underlying network-coupled log-variance processes are governed by the following system of stochastic differential equations:
@@ -50,7 +52,7 @@ The `MarketDataFetcher/data_fetcher.py` pipeline combines **domain knowledge** (
 1. Fetch historical equity prices from Yahoo Finance for the $N$ assets (typically 252 trading days)
 2. Compute log-returns: $r_{i,t} = \ln(P_{i,t} / P_{i,t-1})$
 3. Calculate correlation matrix: $\Sigma = \text{Corr}(\{r_{i,t}\})$
-4. Ensure positive semi-definiteness via eigenvalue correction
+4. Floor small eigenvalues and rescale to unit diagonal before Cholesky decomposition
 5. Compute Cholesky decomposition: $L = \text{cholesky}(\Sigma)$
 6. Export to `cholesky_L_matrix.csv`
 
@@ -74,7 +76,7 @@ This prevents spurious empirical correlations that lack economic justification.
 **Step 2b: Constrained VAR(1) Coefficient Extraction**
 
 1. Fetch historical implied volatility (IV) data from DoltHub for the same $N$ assets
-2. Fit a **Constrained VAR(1) model** to IV changes where:
+2. Align observed IV levels across assets and take first differences. Fit a **Constrained VAR(1) model** to these changes:
    - Only relationships allowed by the skeleton mask receive non-zero coefficients
    - Disallowed edges are exactly 0 during OLS estimation
 3. Extract the VAR(1) coefficient matrix $A_1$
@@ -83,7 +85,7 @@ This prevents spurious empirical correlations that lack economic justification.
 6. Normalize rows: $W[i,:] = W_{\text{raw}}[i,:] / \sum_j W_{\text{raw}}[i,j]$ (row-stochastic)
 7. Export to `calibrated_W_matrix.csv`
 
-**Interpretation**: The VAR(1) coefficient $A_1[i,j]$ represents the average effect of a 1-unit shock in asset $j$'s IV on asset $i$'s IV one step ahead, **subject to the structural constraint imposed by the skeleton**. This ensures:
+**Interpretation**. The coefficient $A_1[i,j]$ measures the change in predicted IV change for asset $i$ associated with a one-unit lagged IV change in asset $j$, holding the other included predictors fixed. The skeleton restricts which predictors each equation can use.
 
 - Structural integrity: Only skeleton-approved relationships can have non-zero effects
 - Statistical grounding: Weights reflect actual historical IV spillover dynamics  
@@ -130,7 +132,7 @@ $$\vec{\Theta}_t = \vec{\theta} + \vec{\gamma} \odot (\vec{N}_t - \vec{X}_{t-1})
 
 $$\vec{X}_t = \vec{X}_{t-1} + \vec{\kappa} \odot \left( \vec{\Theta}_t - \vec{X}_{t-1} \right) \Delta t + \vec{\xi} \odot \Delta \vec{W}_t^v$$
 
-**Step 6: Update Asset Prices (Exact Solution)**
+**Step 6: Update Asset Prices (Lognormal Step With Frozen Variance)**
 
 $$\vec{S}_t = \vec{S}_{t-1} \odot \exp\left[ \left( \vec{r} - \vec{q} - \frac{1}{2}\exp(\vec{X}_{t-1}) \right) \Delta t + \sqrt{\exp(\vec{X}_{t-1})} \odot \Delta \vec{W}_t^S \right]$$
 
@@ -153,7 +155,7 @@ The basis adapts dynamically based on whether an asset receives spillover inputs
 
 The `OptionPricingApp/` directory contains the production engine:
 
-- `network_simulator.h/cpp`: Monte Carlo path generator with Cholesky correlations and network spillovers
+- `network_simulator.h`: Monte Carlo path generator with Cholesky correlations and network spillovers
 - `network_pricers.h`: Template-based `EuropeanPricer` and `AmericanPricer` classes
 - `simulation_runner.h`: Unified wrapper for batch simulation and pricing
 - `option.h`: Payoff definitions (Call/Put × European/American)
@@ -161,24 +163,68 @@ The `OptionPricingApp/` directory contains the production engine:
 
 ---
 
-### 6. Workflow Example
+### 6. Build and Run
 
-**Step 1: Generate calibration matrices**
+Build the C++ project in Visual Studio in Release x64 mode. The project expects Eigen at `C:\Libraries\eigen-5.0.0`. From a Visual Studio Developer PowerShell at the repository root, the project can also be built with MSBuild.
 
-cd MarketDataFetcher python data_fetcher.py
+```powershell
+msbuild OptionPricingApp.slnx /p:Configuration=Release /p:Platform=x64
+```
 
-**Outputs: cholesky_L_matrix.csv, calibrated_W_matrix.csv, W_matrix_network.png**
+Install the Python dependencies in your environment. Run the network demo from `MarketDataFetcher` so the executable can find the matrix CSV files. Regenerate the matrices with `data_fetcher.py` to use the new IV-change regression. The checked-in matrices and `calibrated_params.npy` came from the previous workflow.
 
-**Step 2: Build and run the pricer**
+```powershell
+python -m pip install numpy pandas scipy requests yfinance statsmodels networkx matplotlib
+Set-Location MarketDataFetcher
+python data_fetcher.py
+..\x64\Release\OptionPricingApp.exe
+```
 
-cd ../OptionPricingApp cmake -B build && cmake --build build --config Release ./build/OptionPricingApp.exe
+### 7. Calibrate to Option Prices
+
+The synthetic example generates quotes from known log-variance parameters, fits five parameters with coupling fixed at zero, and reports price error on fresh paths and held-out strikes. The C++ engine simulates once per candidate on a grid containing each quoted expiry. It uses the requested European or American pricer for each contract.
+
+```powershell
+python calibrator.py --exe ..\x64\Release\OptionPricingApp.exe synthetic
+```
+
+For a market snapshot, save one row per unique contract. Use year fractions for `maturity`, prices per share for `bid` and `ask`, `C` or `P` for `side`, and `E` or `A` for `exercise`. Mark held-out contracts as `test`. Use spot, dividend yield, and a flat annual risk-free rate from the same valuation date. The examples below assume you have prepared the named input CSVs.
+
+```csv
+ticker,strike,maturity,side,exercise,bid,ask,split
+AAPL,195,0.25,P,A,4.10,4.30,train
+AAPL,205,0.50,C,A,9.70,10.00,test
+```
+
+Fit each stock individually using multiple training strikes and expiries. The residual divides model price minus mid by the greater of the half-spread and the spread floor.
+
+```powershell
+python calibrator.py --exe ..\x64\Release\OptionPricingApp.exe --rate 0.04 fit aapl.csv --spot 200 --dividend-yield 0.005 |
+    Set-Content -Encoding ascii aapl-fit.json
+python calibrator.py --exe ..\x64\Release\OptionPricingApp.exe --rate 0.04 fit crus.csv --spot 110 |
+    Set-Content -Encoding ascii crus-fit.json
+```
+
+Combine the two input CSVs into a single snapshot with one header and preserve the train/test assignments. The basket command fixes the fitted single-stock parameters and estimates a shared coupling strength `gamma` on training quotes. It compares that fit with `gamma = 0` on the same fresh paths and reports price RMSE and the fraction inside the bid–ask spread. The selected stocks need at least one connecting edge in the supplied `W`.
+
+```powershell
+python calibrator.py --exe ..\x64\Release\OptionPricingApp.exe --rate 0.04 basket basket.csv --fits aapl-fit.json crus-fit.json --w calibrated_W_matrix.csv --l cholesky_L_matrix.csv
+```
+
+Run the pricing and VAR regression checks from `MarketDataFetcher` with a freshly built executable.
+
+```powershell
+$env:OPTION_PRICING_EXE = (Resolve-Path ..\x64\Release\OptionPricingApp.exe).Path
+python -m unittest -v test_calibrator
+```
 
 ---
 
-### 7. References
+### 8. References
 
 **Model Inspiration**:
 
-- Heston (1993): Stochastic volatility
+- Perelló, Sircar & Masoliver (2008): Exponential Ornstein–Uhlenbeck stochastic volatility
+- Heston (1993): Square-root variance model for comparison
 - Diebold & Yilmaz (2012): Spillover indices (theoretical foundation for $W$ construction)
 - Longstaff & Schwartz (2001): Regression-based American option pricing

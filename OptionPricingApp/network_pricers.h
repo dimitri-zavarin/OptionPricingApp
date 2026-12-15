@@ -56,20 +56,22 @@ public:
         : config_(cfg), asset_paths_(paths) {
     }
 
-    Eigen::VectorXd price(const OptionType& opt) const {
-        Eigen::VectorXd option_prices = Eigen::VectorXd::Zero(config_.num_assets);
-        double t = config_.num_steps * config_.dt;
-        double discount_factor = std::exp(-config_.risk_free_rate * t);
-
-        for (int p = 0; p < config_.num_paths; ++p) {
-            Eigen::VectorXd s_t = asset_paths_[p].col(config_.num_steps);
-            Eigen::VectorXd payoffs = s_t.unaryExpr([&opt](double s) {
-                return opt.payoff(s);
-                });
-            option_prices += payoffs;
+    double price_asset_option(int asset_idx, const OptionType& opt) const {
+        const int step = config_.maturity_step(opt.maturity());
+        const double discount = std::exp(-config_.risk_free_rate * config_.time_at_step(step));
+        double payoffs = 0.0;
+        for (const auto& path : asset_paths_) {
+            payoffs += opt.payoff(path(asset_idx, step));
         }
+        return discount * payoffs / config_.num_paths;
+    }
 
-        return (option_prices / static_cast<double>(config_.num_paths)) * discount_factor;
+    Eigen::VectorXd price(const OptionType& opt) const {
+        Eigen::VectorXd prices(config_.num_assets);
+        for (int i = 0; i < config_.num_assets; ++i) {
+            prices(i) = price_asset_option(i, opt);
+        }
+        return prices;
     }
 };
 
@@ -121,8 +123,9 @@ public:
 
     double price_asset_option(int asset_idx, const OptionType& opt) const {
         int num_paths = config_.num_paths;
-        int num_steps = config_.num_steps;
-        double discount_factor = std::exp(-config_.risk_free_rate * config_.dt);
+        int num_steps = config_.maturity_step(opt.maturity());
+        double intrinsic = opt.payoff(config_.S0(asset_idx));
+        if (num_steps == 0) return intrinsic;
         double strike = opt.strike();
 
         // --- Topological Scan: Determine if asset relies on neighbors ---
@@ -154,7 +157,7 @@ public:
 
         // 2. Roll backward through time (T-1 down to 1)
         for (int t = num_steps - 1; t >= 1; --t) {
-            cash_flows *= discount_factor;
+            cash_flows *= std::exp(-config_.risk_free_rate * config_.step_size(t + 1));
 
             std::vector<int> itm_paths;
             itm_paths.reserve(num_paths);
@@ -280,8 +283,8 @@ public:
             std::cout << std::string(45, '-') << "\n" << std::endl;
         }
 
-        cash_flows *= discount_factor;
-        return cash_flows.mean();
+        const double continuation = std::exp(-config_.risk_free_rate * config_.step_size(1)) * cash_flows.mean();
+        return std::max(intrinsic, continuation);
     }
 
     /**

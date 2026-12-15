@@ -85,6 +85,9 @@ equity return correlations. The model tracks a collection of \(N\)
 assets over time \(t \in [0, T]\), where the spot prices are defined by
 the state vector \(\vec{S}_t = [S_{1,t}, S_{2,t}, \dots, S_{N,t}]^T\).
 
+The engine models log variance. With network coupling set to zero, the
+variance process is exponential Ornstein--Uhlenbeck.
+
 \subsubsection{1. Continuous-Time Model Dynamics
 (SDEs)}\label{continuous-time-model-dynamics-sdes}
 
@@ -172,7 +175,8 @@ spillover coefficients):
 \item
   Calculate correlation matrix: \(\Sigma = \text{Corr}(\{r_{i,t}\})\)
 \item
-  Ensure positive semi-definiteness via eigenvalue correction
+  Floor small eigenvalues and rescale to unit diagonal before Cholesky
+  decomposition
 \item
   Compute Cholesky decomposition: \(L = \text{cholesky}(\Sigma)\)
 \item
@@ -210,7 +214,8 @@ justification.
   Fetch historical implied volatility (IV) data from DoltHub for the
   same \(N\) assets
 \item
-  Fit a \textbf{Constrained VAR(1) model} to IV changes where:
+  Align observed IV levels across assets and take first differences. Fit
+  a \textbf{Constrained VAR(1) model} to these changes:
 
   \begin{itemize}
   \tightlist
@@ -236,21 +241,21 @@ justification.
   Export to \passthrough{\lstinline!calibrated\_W\_matrix.csv!}
 \end{enumerate}
 
-\textbf{Interpretation}: The VAR(1) coefficient \(A_1[i,j]\) represents
-the average effect of a 1-unit shock in asset \(j\)'s IV on asset
-\(i\)'s IV one step ahead, \textbf{subject to the structural constraint
-imposed by the skeleton}. This ensures:
+\textbf{Interpretation}. The coefficient \(A_1[i,j]\) measures the
+change in predicted IV change for asset \(i\) associated with a one-unit
+lagged IV change in asset \(j\), holding the other included predictors
+fixed. The skeleton restricts which predictors each equation can use.
 
 \begin{itemize}
 \tightlist
 \item
-  ✅ Structural integrity: Only skeleton-approved relationships can have
+  Structural integrity: Only skeleton-approved relationships can have
   non-zero effects
 \item
-  ✅ Statistical grounding: Weights reflect actual historical IV
-  spillover dynamics\\
+  Statistical grounding: Weights reflect actual historical IV spillover
+  dynamics\\
 \item
-  ✅ Simplicity: VAR is the standard econometric tool for multivariate
+  Simplicity: VAR is the standard econometric tool for multivariate
   time-series
 \end{itemize}
 
@@ -323,7 +328,8 @@ processes.
 
 \[\vec{X}_t = \vec{X}_{t-1} + \vec{\kappa} \odot \left( \vec{\Theta}_t - \vec{X}_{t-1} \right) \Delta t + \vec{\xi} \odot \Delta \vec{W}_t^v\]
 
-\textbf{Step 6: Update Asset Prices (Exact Solution)}
+\textbf{Step 6: Update Asset Prices (Lognormal Step With Frozen
+Variance)}
 
 \[\vec{S}_t = \vec{S}_{t-1} \odot \exp\left[ \left( \vec{r} - \vec{q} - \frac{1}{2}\exp(\vec{X}_{t-1}) \right) \Delta t + \sqrt{\exp(\vec{X}_{t-1})} \odot \Delta \vec{W}_t^S \right]\]
 
@@ -361,7 +367,7 @@ production engine:
 \begin{itemize}
 \tightlist
 \item
-  \passthrough{\lstinline!network\_simulator.h/cpp!}: Monte Carlo path
+  \passthrough{\lstinline!network\_simulator.h!}: Monte Carlo path
   generator with Cholesky correlations and network spillovers
 \item
   \passthrough{\lstinline!network\_pricers.h!}: Template-based
@@ -380,30 +386,107 @@ production engine:
 
 \begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
 
-\subsubsection{6. Workflow Example}\label{workflow-example}
+\subsubsection{6. Build and Run}\label{build-and-run}
 
-\textbf{Step 1: Generate calibration matrices}
+Build the C++ project in Visual Studio in Release x64 mode. The project
+expects Eigen at \passthrough{\lstinline!C:\\Libraries\\eigen-5.0.0!}.
+From a Visual Studio Developer PowerShell at the repository root, the
+project can also be built with MSBuild.
 
-cd MarketDataFetcher python data\_fetcher.py
+\begin{lstlisting}
+msbuild OptionPricingApp.slnx /p:Configuration=Release /p:Platform=x64
+\end{lstlisting}
 
-\textbf{Outputs: cholesky\_L\_matrix.csv, calibrated\_W\_matrix.csv,
-W\_matrix\_network.png}
+Install the Python dependencies in your environment. Run the network
+demo from \passthrough{\lstinline!MarketDataFetcher!} so the executable
+can find the matrix CSV files. Regenerate the matrices with
+\passthrough{\lstinline!data\_fetcher.py!} to use the new IV-change
+regression. The checked-in matrices and
+\passthrough{\lstinline!calibrated\_params.npy!} came from the previous
+workflow.
 
-\textbf{Step 2: Build and run the pricer}
+\begin{lstlisting}
+python -m pip install numpy pandas scipy requests yfinance statsmodels networkx matplotlib
+Set-Location MarketDataFetcher
+python data_fetcher.py
+..\x64\Release\OptionPricingApp.exe
+\end{lstlisting}
 
-cd ../OptionPricingApp cmake -B build \&\& cmake --build build --config
-Release ./build/OptionPricingApp.exe
+\subsubsection{7. Calibrate to Option
+Prices}\label{calibrate-to-option-prices}
+
+The synthetic example generates quotes from known log-variance
+parameters, fits five parameters with coupling fixed at zero, and
+reports price error on fresh paths and held-out strikes. The C++ engine
+simulates once per candidate on a grid containing each quoted expiry. It
+uses the requested European or American pricer for each contract.
+
+\begin{lstlisting}
+python calibrator.py --exe ..\x64\Release\OptionPricingApp.exe synthetic
+\end{lstlisting}
+
+For a market snapshot, save one row per unique contract. Use year
+fractions for \passthrough{\lstinline!maturity!}, prices per share for
+\passthrough{\lstinline!bid!} and \passthrough{\lstinline!ask!},
+\passthrough{\lstinline!C!} or \passthrough{\lstinline!P!} for
+\passthrough{\lstinline!side!}, and \passthrough{\lstinline!E!} or
+\passthrough{\lstinline!A!} for \passthrough{\lstinline!exercise!}. Mark
+held-out contracts as \passthrough{\lstinline!test!}. Use spot, dividend
+yield, and a flat annual risk-free rate from the same valuation date.
+The examples below assume you have prepared the named input CSVs.
+
+\begin{lstlisting}
+ticker,strike,maturity,side,exercise,bid,ask,split
+AAPL,195,0.25,P,A,4.10,4.30,train
+AAPL,205,0.50,C,A,9.70,10.00,test
+\end{lstlisting}
+
+Fit each stock individually using multiple training strikes and
+expiries. The residual divides model price minus mid by the greater of
+the half-spread and the spread floor.
+
+\begin{lstlisting}
+python calibrator.py --exe ..\x64\Release\OptionPricingApp.exe --rate 0.04 fit aapl.csv --spot 200 --dividend-yield 0.005 |
+    Set-Content -Encoding ascii aapl-fit.json
+python calibrator.py --exe ..\x64\Release\OptionPricingApp.exe --rate 0.04 fit crus.csv --spot 110 |
+    Set-Content -Encoding ascii crus-fit.json
+\end{lstlisting}
+
+Combine the two input CSVs into a single snapshot with one header and
+preserve the train/test assignments. The basket command fixes the fitted
+single-stock parameters and estimates a shared coupling strength
+\passthrough{\lstinline!gamma!} on training quotes. It compares that fit
+with \passthrough{\lstinline!gamma = 0!} on the same fresh paths and
+reports price RMSE and the fraction inside the bid--ask spread. The
+selected stocks need at least one connecting edge in the supplied
+\passthrough{\lstinline!W!}.
+
+\begin{lstlisting}
+python calibrator.py --exe ..\x64\Release\OptionPricingApp.exe --rate 0.04 basket basket.csv --fits aapl-fit.json crus-fit.json --w calibrated_W_matrix.csv --l cholesky_L_matrix.csv
+\end{lstlisting}
+
+Run the pricing and VAR regression checks from
+\passthrough{\lstinline!MarketDataFetcher!} with a freshly built
+executable.
+
+\begin{lstlisting}
+$env:OPTION_PRICING_EXE = (Resolve-Path ..\x64\Release\OptionPricingApp.exe).Path
+python -m unittest -v test_calibrator
+\end{lstlisting}
 
 \begin{center}\rule{0.5\linewidth}{0.5pt}\end{center}
 
-\subsubsection{7. References}\label{references}
+\subsubsection{8. References}\label{references}
 
 \textbf{Model Inspiration}:
 
 \begin{itemize}
 \tightlist
 \item
-  Heston (1993): Stochastic volatility
+  Perelló, Sircar \& Masoliver (2008): Exponential Ornstein--Uhlenbeck
+  stochastic volatility
+\item
+  Heston (1993): Square-root variance model for comparison
 \item
   Diebold \& Yilmaz (2012): Spillover indices (theoretical foundation
   for \(W\) construction)
